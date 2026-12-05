@@ -1,0 +1,20 @@
+{
+  "name": "orca-skills",
+  "interface": {
+    "displayName": "Orca skills"
+  },
+  "plugins": [
+    {
+      "name": "orca-workflows",
+      "source": {
+        "source": "local",
+        "path": "./plugins/orca-workflows"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development"
+    }
+  ]
+}
