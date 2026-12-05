@@ -2,7 +2,7 @@
 name: orca-setup
 description: >-
   Check how you use Orca and tighten your setup, one approved change at a time. Audits read-only first, then offers
-  bundled skills, worktree role and cleanup rules for your global agent instructions, a hook that stops
+  bundled skills, worktree role, cleanup and orca-cli rules for your global agent instructions, a hook that stops
   `git worktree remove` on Orca worktrees, a session-start hook that says when a cleanup pass is due, adding your
   projects to Orca and Agent sleep, then per-repository orca.yaml (a setup script and an archive script fitted to the
   project, and shared directories, for one repository or all of them). Runs only when you invoke it (/orca-setup in
@@ -28,7 +28,7 @@ Verified on: Orca CLI 1.4.253 (P1, Y1 and Y2 on 1.4.284), macOS, Claude Code / C
    section 8 table, tell the user this is a pre-release draft.
 4. With each question, give the explainer link from section 8. If it is `TBD`, ask without a link; never invent one.
    Speak the user's language.
-5. Items have two scopes. S1, R1–R3, H1–H2, P1 and G1 are set once per machine, live in the user's home directory or
+5. Items have two scopes. S1, R1–R4, H1–H2, P1 and G1 are set once per machine, live in the user's home directory or
    in Orca, and affect only this user. Y1–Y3 are set once per repository in its `orca.yaml`, which is committed, so
    everyone who uses the repository gets them. Go through the per-machine items first, then the per-repository ones,
    and tell the user which scope each item has when you ask.
@@ -60,7 +60,7 @@ and whether you recommend it. Do not ask about items already done.
   `~/.agents/skills` and are linked to every detected agent (<list from the dry-run>)."
 - Apply: `orca skills install --skill <name>`. Verify: run the dry-run again.
 
-## 3. Global instruction rules (R1–R3)
+## 3. Global instruction rules (R1–R4)
 
 Skip a rule if one with the same meaning already exists. If an existing rule matches an earlier version of this
 skill's text, for example an R3 that checks only `linkedPR.state`, has no session-start trigger or removes without
@@ -178,6 +178,24 @@ language. Tell the user the rules take effect from the next session.
 ```
 
 - Do not remove any existing worktree while applying this. Only list the candidates.
+
+### R4. Read the orca-cli skill before other orca commands
+
+- Fits anyone whose agents run `orca` commands, with or without R1. Skip it if the instructions already have a rule
+  with the same meaning.
+- The bundled `orca-cli` skill loads only when its description matches the request, and an agent that expects to
+  learn a command from `--help` often runs it without the skill. The skill holds what `--help` does not: which
+  executable to run (on Linux outside Orca's terminals, bare `orca` is usually the GNOME screen reader), how to retry
+  `runtime_unavailable` without running a change twice, and never to run `orca open` to retry.
+- Ask: "Agents sometimes run `orca` commands from `--help` alone and miss the usage rules in the `orca-cli` skill.
+  Should they read that skill first? It adds a few lines to every session's instructions."
+
+```markdown
+- Before running an `orca` command these instructions don't spell out
+  (`orca agent launch`, `orca terminal`, the embedded browser and so on), read the
+  `orca-cli` skill, or `orca skills get orca-cli` where the skill isn't loaded, and
+  confirm the flags with that command's `--help`.
+```
 
 ## 4. Hooks (H1–H2)
 
@@ -386,6 +404,7 @@ The text refers to these only by ID. When the video is published, edit only this
 | R1 | Using the primary as coordinator | TBD |
 | R2 | Keeping workspace status current | TBD |
 | R3 | Rules for cleaning up finished worktrees | TBD |
+| R4 | Reading the orca-cli skill first | TBD |
 | H1 | A hook instead of an instruction | TBD |
 | H2 | A session-start reminder for cleanup | TBD |
 | P1 | Adding your projects to Orca | TBD |
