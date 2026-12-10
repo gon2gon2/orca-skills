@@ -5,7 +5,7 @@
 # The fake gh answers the GraphQL query from $FAKE/gh.json plus the branches in origin.git, and
 # logs every `gh issue comment` to $FAKE/comments.log. The fake orca keeps its worktrees and
 # references in $FAKE/orca.json, creates worktrees with `git worktree add`, and logs every
-# create, reference add and rm to $FAKE/orca.log.
+# create, reference add, terminal close and rm to $FAKE/orca.log.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(cd "$(mktemp -d)" && pwd -P)
@@ -102,6 +102,15 @@ elif a[:2] == ["worktree", "create"]:
                             "liveTerminalCount": 0, "unverifiableTerminalCount": 0, "agents": []})
     json.dump(st, open(path, "w"))
     ok({"worktree": {"id": wid, "path": wt}})
+elif a[:2] == ["terminal", "close"]:
+    log("terminal close " + " ".join(a[2:]))
+    h = opt("--terminal")
+    for w in st["worktrees"]:
+        if any(ag.get("address") == h for ag in w["agents"]):
+            w["agents"] = [ag for ag in w["agents"] if ag.get("address") != h]
+            w["liveTerminalCount"] -= 1
+    json.dump(st, open(path, "w"))
+    ok({"closed": h})
 elif a[:2] == ["worktree", "rm"]:
     log("rm " + " ".join(a[2:]))
     sel = opt("--worktree")
@@ -197,7 +206,7 @@ PY
 }
 
 BEFORE=2026-12-10T09:00:00+09:00 DAY=2026-12-10T11:00:00+09:00 EVENING=2026-12-10T19:30:00+09:00
-SAT=2026-12-12T11:00:00+09:00
+SAT=2026-12-12T11:00:00+09:00 NEXTDAY=2026-12-11T11:00:00+09:00
 D() { (cd "$P" && python3 "$here/desks.py" --repo o/r "$@"); }
 pass=0 fail=0
 ok() { pass=$((pass + 1)); }
@@ -318,6 +327,14 @@ has "push rejected reported" "$out" "push rejected"
 [ "$(grep -c '^=== ' "$tmp/comments.log")" = $((n_before + 1)) ] && ok || no "handoff not posted when the push failed"
 hasnt "no rm for a kept desk" "$(grep '^rm' "$tmp/orca.log")" "desk-r-2"
 has "the WIP commit was made" "$(git -C "$tmp/wt/desk-r-2" log -1 --format=%s)" "WIP"
+# A kept desk is tried once per evening: a later run that evening does not post another handoff.
+closing=$(ISSUE_DESKS_NOW=$EVENING D plan --json | jq_ '[x["number"] for x in d["to_close"]]')
+hasnt "a kept desk is not due again the same evening" "$closing" "2"; has "others still due" "$closing" "8"
+# Next morning a kept desk is simply still open: it is not closed, and not opened again.
+next=$(ISSUE_DESKS_NOW=$NEXTDAY D plan --json)
+hasnt "kept desk not closed in the morning" "$(echo "$next" | jq_ '[x["number"] for x in d["to_close"]]')" "2"
+has "kept desk listed as open" "$(echo "$next" | jq_ '[x["number"] for x in d["open"]]')" "2"
+hasnt "kept desk not reopened" "$(echo "$next" | jq_ '[x["number"] for x in d["to_open"]]')" "2"
 
 # row: the user is still working at closing time.
 orca_row desk-r-8 liveTerminalCount 1
@@ -329,7 +346,13 @@ orca_row desk-r-8 liveTerminalCount 0
 orca_row desk-r-8 agents '[{"agentType": "claude", "state": "working"}]'
 out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "busy agent keeps the desk" $? 2
 has "names the agent" "$out" "working"
-orca_row desk-r-8 agents '[{"agentType": "claude", "state": "done"}]'
+# The desk's own agent is done, but a second terminal is live: the user is still in there.
+orca_row desk-r-8 agents '[{"agentType": "claude", "state": "done", "hasLivePty": true, "address": "term_8"}]'
+orca_row desk-r-8 liveTerminalCount 2
+out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "an extra live terminal keeps the desk" $? 2
+has "names the extra terminal" "$out" "not an agent's"
+hasnt "the idle agent is left alone then" "$(cat "$tmp/orca.log")" "terminal close"
+orca_row desk-r-8 liveTerminalCount 1
 # Never push to a branch that is not <login>/issue-<n>.
 python3 - "$tmp/state/o__r/desks.json" <<'PY'
 import json, sys
@@ -344,6 +367,8 @@ import json, sys
 p = sys.argv[1]; s = json.load(open(p)); s["desks"]["8"]["branch"] = "me/issue-8"; json.dump(s, open(p, "w"))
 PY
 out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md"); code "close 8 once checks pass" $? 0
+has "the done agent's terminal is closed first" "$(cat "$tmp/orca.log")" "terminal close --terminal term_8"
+has "then the desk is removed" "$(tail -1 "$tmp/orca.log")" "rm --worktree id:R1::$tmp/wt/desk-r-8"
 
 # row: a desk not made by issue-desks is never closed.
 out=$(ISSUE_DESKS_NOW=$EVENING D close 6 --handoff-file "$tmp/h1.md" 2>&1); code "close refuses an unrecorded desk" $? 1

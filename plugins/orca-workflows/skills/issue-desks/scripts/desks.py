@@ -16,11 +16,14 @@ config `.orca/issue-desks.json` in the primary:
                               WIP-commit, push, post the handoff comment, remove the worktree
 
 Desks are opened in the open window (open <= now < close, on the configured days, once
-`open_after` holds) and closed from the close time on; a desk left open from an earlier day
-can be closed at any time.
+`open_after` holds) and are due to close from the close time on, once per evening: a desk kept
+at closing time is not due again until the next evening, though `close` can be run on it at
+any time. A kept desk is still open the next morning and is not opened again.
 
 `close` exits 2 when it kept the worktree because a check failed (push rejected, handoff comment
-failed, a live terminal, an agent that is not done); the save steps still ran. When a commit
+failed, a live terminal that is not an agent's, an agent that is not done); the save steps still
+ran. When every agent in the desk is done and nothing else is live, it closes the agents'
+terminals (`orca terminal close`) before removing the worktree. When a commit
 hook rejects the WIP commit, it also exits 2, and then pushes nothing and posts no handoff. It
 commits through the repo's hooks, never force
 pushes, pushes only to `<login>/issue-<n>`, and removes only worktrees it recorded as its own.
@@ -342,16 +345,23 @@ def local_branch(c, branch, remote):
 
 
 def check_row(w):
-    """Why a desk's worktree must be kept, from its `orca worktree ps` row."""
+    """(why the desk must be kept, the terminals of its idle agents) from its `orca worktree ps` row.
+
+    The desk's own agent keeps a terminal live all day. When every agent is done and no other
+    terminal is live, those terminals are the only thing left, and close may stop them.
+    """
     why = []
-    if w.get("liveTerminalCount", 0) > 0:
-        why.append(f"liveTerminalCount is {w['liveTerminalCount']}")
-    if w.get("unverifiableTerminalCount", 0) > 0:
-        why.append(f"unverifiableTerminalCount is {w['unverifiableTerminalCount']}")
-    for ag in w.get("agents") or []:
+    agents = w.get("agents") or []
+    for ag in agents:
         if ag.get("state") != "done":
             why.append(f"agent {ag.get('agentType') or ag.get('address') or '?'} is {ag.get('state')}")
-    return why
+    ptys = [ag["address"] for ag in agents if ag.get("hasLivePty") and ag.get("address")]
+    live = w.get("liveTerminalCount", 0)
+    if live > len(ptys):
+        why.append(f"liveTerminalCount is {live}, {live - len(ptys)} of them not an agent's")
+    if w.get("unverifiableTerminalCount", 0) > 0:
+        why.append(f"unverifiableTerminalCount is {w['unverifiableTerminalCount']}")
+    return why, ptys
 
 
 def build_plan(c):
@@ -367,6 +377,8 @@ def build_plan(c):
     day_ok = DAYS[c.now.weekday()] in c.cfg["days"]
     in_window = day_ok and c.cfg["open"] <= t < c.cfg["close"]
     closing = t >= c.cfg["close"]
+    hh, mm = map(int, c.cfg["close"].split(":"))
+    close_at = c.now.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
     for n, issue in sorted(c.issues.items()):
         who = [x["login"] for x in issue["assignees"]["nodes"]]
@@ -406,9 +418,12 @@ def build_plan(c):
 
     for n, desk in sorted(desks.items()):
         w = c.rows.get(desk["worktree_id"])
-        due = closing or desk["opened_date"] < c.today
+        # One close attempt per evening: a desk kept at closing time stays open until the next
+        # evening (or a manual close), so a later run does not post a second handoff.
+        tried = (desk.get("last_close") or {}).get("attempt_at")
+        due = closing and not (tried and datetime.datetime.fromisoformat(tried) >= close_at)
         entry = {"number": n, "worktree": desk["path"], "branch": desk["branch"], "gone": w is None,
-                 "keep": check_row(w) if w else []}
+                 "keep": check_row(w)[0] if w else []}
         if w is None:
             conflicts.append({"kind": "closed-by-merge", "issue": n, "blocking": False, "worktree": desk["path"],
                               "detail": "the worktree is gone (R3 removed it after a merge); close records it"})
@@ -610,7 +625,8 @@ def cmd_close(c, a):
     committed, err = wip_commit(c, n, path)
     if err:
         # Nothing new was saved, so post no handoff that would say it was, and push nothing.
-        desk["last_close"] = {"at": now_iso(), "kept": ["WIP commit rejected"], "pushed": False}
+        desk["last_close"] = {"at": now_iso(), "attempt_at": c.now.isoformat(), "kept": ["WIP commit rejected"],
+                              "pushed": False}
         save_state(c, st)
         print(f"#{n}: kept the worktree {path}:\n  WIP commit rejected; the changes are still uncommitted there, "
               "no push and no handoff comment. The commit said:")
@@ -629,7 +645,20 @@ def cmd_close(c, a):
     os.unlink(f.name)
     if p.returncode != 0:
         keep.append(f"handoff comment failed: {p.stderr.strip()} (check the issue before retrying)")
-    keep += check_row(w)
+    why, ptys = check_row(w)
+    keep += why
+    if not keep and ptys:
+        # Every agent is done and nothing else is live: stop the agents' terminals. The handoff
+        # and the work are on GitHub by now, and the desk is scratch space.
+        for h in ptys:
+            r = run(["orca", "terminal", "close", "--terminal", h, "--json"])
+            if r.returncode != 0:
+                keep.append(f"could not close the agent terminal {h}: {(r.stderr or r.stdout).strip()[:200]}")
+        if not keep:
+            read_orca(c)
+            w2 = c.rows.get(desk["worktree_id"])
+            if w2 and w2.get("liveTerminalCount", 0) > 0:
+                keep.append(f"liveTerminalCount is still {w2['liveTerminalCount']} after closing the agents' terminals")
 
     saved = (f"#{n}: " + ("WIP committed, " if committed else "nothing to commit, ")
              + (f"pushed {sha[:7]} to {branch}" if pushed else "not pushed")
@@ -640,7 +669,8 @@ def cmd_close(c, a):
         if res.returncode != 0:
             keep.append(f"orca worktree rm failed: {(res.stderr or res.stdout).strip()[:300]}")
     if keep:
-        desk["last_close"] = {"at": now_iso(), "kept": keep, "sha": sha, "pushed": pushed}
+        desk["last_close"] = {"at": now_iso(), "attempt_at": c.now.isoformat(), "kept": keep, "sha": sha,
+                              "pushed": pushed}
         save_state(c, st)
         print(saved)
         print(f"#{n}: kept the worktree {path}:\n" + "\n".join(f"  {k}" for k in keep))

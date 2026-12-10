@@ -1,8 +1,8 @@
 # issue-desks design
 
-Status: `scripts/desks.py` is implemented (tested against fakes, see `scripts/test.sh`). SKILL.md, the bootstrap
-and cross-repo desks are not yet. Where the script settled or changed something below, "What desks.py does" at
-the end says so.
+Status: `scripts/desks.py` and `SKILL.md` (with the bootstrap) are written, and `desks.py` is tested against
+fakes (`scripts/test.sh`). Nothing has run against a real repo yet, and cross-repo desks are not implemented.
+Where the script settled or changed something below, "What desks.py does" at the end says so.
 
 ## What it is for
 
@@ -148,8 +148,15 @@ These points were settled while writing `scripts/desks.py`; they change or add t
   branch prefix: the branch is always `<login>/issue-<n>`, because the login in the name is the claim between
   people, so it is not a setting.
 - What is due: desks open in the window `open <= now < close` on the configured days once `open_after` holds, and
-  close from `close` on. A desk left open from an earlier day can be closed at any time. `--has-work` answers from
-  that, reads only and takes no lock, so a precheck never waits on the lock.
+  are due to close from `close` on, once per evening. A desk kept at closing time (`close` exited 2) is not due
+  again until the next evening, so a second run that evening posts no second handoff; `close <n>` by hand still
+  works at any time. The next morning a kept desk is simply still open: it is neither closed nor opened again.
+  `--has-work` answers from that, reads only and takes no lock, so a precheck never waits on the lock.
+- The desk's own agent keeps a terminal live all day, so a plain `liveTerminalCount > 0` check would keep every
+  desk. `close` counts the agents' terminals (`agents[]` with `hasLivePty` and an `address`) apart from the
+  others. When every agent is `done` and no other terminal is live, it closes the agents' terminals with
+  `orca terminal close --terminal <handle>`, checks `liveTerminalCount` is 0 again, and removes the worktree. A
+  live terminal that is not an agent's means the user is still there, and the desk is kept.
 - The API budget is read from the same GraphQL query, so it is checked after that one query: below 200 points
   left, the run opens nothing and says so.
 - One more conflict: a local branch `<login>/issue-<n>` in the primary with commits on no remote blocks the open
