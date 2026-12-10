@@ -5,7 +5,7 @@
 # The fake gh answers the GraphQL query from $FAKE/gh.json plus the branches in origin.git, and
 # logs every `gh issue comment` to $FAKE/comments.log. The fake orca keeps its worktrees and
 # references in $FAKE/orca.json, creates worktrees with `git worktree add`, and logs every
-# create and rm to $FAKE/orca.log.
+# create, reference add and rm to $FAKE/orca.log.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(cd "$(mktemp -d)" && pwd -P)
@@ -79,6 +79,14 @@ if a[:2] == ["worktree", "ps"]:
     ok({"worktrees": st["worktrees"], "truncated": False})
 elif a[:2] == ["reference", "find"]:
     ok({"kind": "reference_matches", "matches": st["refs"].get(a[2], []), "truncated": False})
+elif a[:2] == ["reference", "add"]:
+    log("reference add " + " ".join(a[2:]))
+    if os.path.exists(os.path.join(d, "fail-reference")):
+        sys.exit("reference add: boom")
+    sel = opt("--worktree")
+    st["refs"].setdefault(a[2], []).append({"workspace": {"id": sel[3:], "name": sel}, "agents": []})
+    json.dump(st, open(path, "w"))
+    ok({"added": [a[2]]})
 elif a[:2] == ["worktree", "create"]:
     log("create " + " ".join(a[2:]))
     primary = [w for w in st["worktrees"] if w["isMainWorktree"]][0]["path"]
@@ -103,6 +111,8 @@ elif a[:2] == ["worktree", "rm"]:
         # What Orca does underneath; the branch stays, as Orca keeps a branch it can't prove merged.
         subprocess.run(["git", "-C", primary, "worktree", "remove", "--force", w["path"]], capture_output=True)
     st["worktrees"] = [w for w in st["worktrees"] if w not in gone]
+    for url in st["refs"]:
+        st["refs"][url] = [m for m in st["refs"][url] if "id:" + m["workspace"]["id"] != sel]
     json.dump(st, open(path, "w"))
     ok({"removed": True})
 else:
@@ -201,6 +211,7 @@ jq_() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 hasnt "no force push" "$(grep -n -e '--force' -e 'push -f' "$here/desks.py")" "push"
 hasnt "no git worktree remove" "$(grep -n 'worktree", "remove\|worktree remove' "$here/desks.py")" "remove"
 hasnt "no rm -rf" "$(grep -n 'rmtree\|rm -rf' "$here/desks.py")" "r"
+hasnt "no --no-verify: commits go through the repo's hooks" "$(grep -n 'no-verify' "$here/desks.py")" "verify"
 
 # --- timing and open_after
 out=$(ISSUE_DESKS_NOW=$BEFORE D --has-work); code "has-work before the open time" $? 1
@@ -260,15 +271,25 @@ has "create base is the default branch" "$log" "--base-branch origin/main"
 has "create branch" "$log" "--branch me/issue-1"
 has "brief body" "$out" "Fix the thing"; has "brief comment" "$out" "first look"
 has "state made_by" "$(cat "$tmp/state/o__r/desks.json")" '"made_by": "issue-desks"'
+has "reference add after create" "$(grep '^reference add' "$tmp/orca.log")" \
+  "reference add https://github.com/o/r/issues/1 --worktree id:R1::$tmp/wt/desk-r-1"
+has "reference find now finds the desk" "$(orca reference find https://github.com/o/r/issues/1 --json)" "R1::$tmp/wt/desk-r-1"
+hasnt "the desk's own reference is not a holder" "$(ISSUE_DESKS_NOW=$DAY D plan --json)" "held-elsewhere\", \"issue\": 1"
 out=$(ISSUE_DESKS_NOW=$DAY D open 1 2>&1); code "open twice refuses" $? 1; has "already open" "$out" "already"
 
 out=$(ISSUE_DESKS_NOW=$DAY D open 2); code "open 2 from the remote branch" $? 0
-has "row: morning starts from the remote head" "$(tail -1 "$tmp/orca.log")" "--base-branch origin/me/issue-2"
+has "row: morning starts from the remote head" "$(grep '^create' "$tmp/orca.log" | tail -1)" "--base-branch origin/me/issue-2"
 has "row: comments since my last handoff" "$out" "after handoff"; has "last handoff" "$out" "did A"
 hasnt "no comments before the handoff" "$out" "old note"
 has "brief commits ahead" "$out" "two: bob"; has "brief commits ahead (mine)" "$out" "two: mine"
 has "brief warns about others" "$out" "bob"
-ISSUE_DESKS_NOW=$DAY D open 8 >/dev/null; code "open 8" $? 0
+touch "$tmp/fail-reference"
+out=$(ISSUE_DESKS_NOW=$DAY D open 8 2>&1); code "open 8 keeps the desk when reference add fails" $? 0
+rm "$tmp/fail-reference"
+has "reference failure reported" "$out" "orca reference add failed"
+has "brief still printed" "$out" "Desk for #8"
+has "desk 8 recorded despite it" "$(cat "$tmp/state/o__r/desks.json")" '"path": "'"$tmp"'/wt/desk-r-8"'
+[ -d "$tmp/wt/desk-r-8" ] && ok || no "desk 8 worktree missing"
 out=$(ISSUE_DESKS_NOW=$DAY D --has-work); code "has-work after opening everything" $? 1
 
 # --- close
@@ -295,7 +316,7 @@ out=$(ISSUE_DESKS_NOW=$EVENING D close 2 --handoff-file "$tmp/h1.md" 2>&1); code
 has "push rejected reported" "$out" "push rejected"
 [ "$(git -C "$tmp/origin.git" rev-parse me/issue-2)" = "$bob_head" ] && ok || no "remote branch was overwritten"
 [ "$(grep -c '^=== ' "$tmp/comments.log")" = $((n_before + 1)) ] && ok || no "handoff not posted when the push failed"
-hasnt "no rm for a kept desk" "$(tail -1 "$tmp/orca.log")" "desk-r-2"
+hasnt "no rm for a kept desk" "$(grep '^rm' "$tmp/orca.log")" "desk-r-2"
 has "the WIP commit was made" "$(git -C "$tmp/wt/desk-r-2" log -1 --format=%s)" "WIP"
 
 # row: the user is still working at closing time.
@@ -341,11 +362,28 @@ out=$(ISSUE_DESKS_NOW=$EVENING D --has-work); code "has-work after closing every
 
 # A failed handoff comment keeps the desk.
 ISSUE_DESKS_NOW=$DAY D open 1 >/dev/null; code "reopen 1 from its branch" $? 0
-has "reopen base" "$(tail -1 "$tmp/orca.log")" "--base-branch origin/me/issue-1"
+has "reopen base" "$(grep '^create' "$tmp/orca.log" | tail -1)" "--base-branch origin/me/issue-1"
 touch "$tmp/fail-comment"
 out=$(ISSUE_DESKS_NOW=$EVENING D close 1 --handoff-file "$tmp/h1.md" 2>&1); code "failed comment keeps the desk" $? 2
 has "comment failure named" "$out" "handoff comment"
 rm "$tmp/fail-comment"
+
+# A commit hook that rejects the WIP commit: nothing pushed, no handoff, desk kept, hook output shown.
+printf '#!/bin/sh\necho "world-guard: blocked this commit" >&2\nexit 1\n' > "$P/.git/hooks/pre-commit"
+chmod +x "$P/.git/hooks/pre-commit"
+echo hooked > "$tmp/wt/desk-r-1/hooked.txt"
+head_before=$(git -C "$tmp/origin.git" rev-parse me/issue-1)
+n_before=$(grep -c '^=== ' "$tmp/comments.log")
+rm_before=$(grep -c '^rm' "$tmp/orca.log")
+out=$(ISSUE_DESKS_NOW=$EVENING D close 1 --handoff-file "$tmp/h1.md" 2>&1); code "a rejecting hook keeps the desk" $? 2
+has "hook output reported" "$out" "world-guard: blocked this commit"
+has "names the failed check" "$out" "WIP commit rejected"
+[ "$(grep -c '^=== ' "$tmp/comments.log")" = "$n_before" ] && ok || no "posted a handoff although the work was not saved"
+[ "$(grep -c '^rm' "$tmp/orca.log")" = "$rm_before" ] && ok || no "removed a desk whose work was not saved"
+[ "$(git -C "$tmp/origin.git" rev-parse me/issue-1)" = "$head_before" ] && ok || no "pushed although the commit failed"
+has "work still uncommitted" "$(git -C "$tmp/wt/desk-r-1" status --porcelain)" "hooked.txt"
+has "state still open" "$(cat "$tmp/state/o__r/desks.json")" '"status": "open"'
+rm "$P/.git/hooks/pre-commit"
 
 # Cross-repo config.
 cp "$P/.orca/issue-desks.json" "$tmp/cfg.bak"

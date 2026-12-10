@@ -19,8 +19,10 @@ Desks are opened in the open window (open <= now < close, on the configured days
 `open_after` holds) and closed from the close time on; a desk left open from an earlier day
 can be closed at any time.
 
-`close` exits 2 when it saved the work but kept the worktree because a check failed (push
-rejected, handoff comment failed, a live terminal, an agent that is not done). It never force
+`close` exits 2 when it kept the worktree because a check failed (push rejected, handoff comment
+failed, a live terminal, an agent that is not done); the save steps still ran. When a commit
+hook rejects the WIP commit, it also exits 2, and then pushes nothing and posts no handoff. It
+commits through the repo's hooks, never force
 pushes, pushes only to `<login>/issue-<n>`, and removes only worktrees it recorded as its own.
 
 State lives in <state>/<OWNER>__<NAME>/ (desks.json and the lock): <state> is --state-dir, then
@@ -536,6 +538,12 @@ def cmd_open(c, a):
                            "path": path, "name": desk_name(c, n), "branch": branch, "base": base,
                            "opened_at": now_iso(), "opened_date": c.today}
     save_state(c, st)
+    # `--issue` sets linkedIssue only; the reference is what `orca reference find <url>` sees.
+    ref = run(["orca", "reference", "add", c.issues[n]["url"], "--worktree", f"id:{wid}", "--json"])
+    if ref.returncode != 0:
+        print(f"Warning: orca reference add failed, so a flow that only runs `orca reference find "
+              f"{c.issues[n]['url']}` will not see this desk. The desk is open and recorded. Orca said: "
+              f"{(ref.stderr or ref.stdout).strip()[:300]}\n")
     others = [x for x in p["conflicts"] if x["issue"] == n and not x["blocking"]]
     print(brief(c, n, c.issues[n], path, branch, base, others))
 
@@ -544,17 +552,21 @@ def cmd_open(c, a):
 
 
 def wip_commit(c, n, path):
-    """Commit everything except untracked pnpm-lock.yaml files. Returns True if it committed."""
+    """Commit everything except untracked pnpm-lock.yaml files, through the repo's commit hooks.
+
+    Returns (committed, error): error is the output of a commit that failed, such as a hook's.
+    """
     lines = git(path, "status", "--porcelain", "-uall").splitlines()
     skip = [ln[3:] for ln in lines if ln.startswith("?? ") and os.path.basename(ln[3:]) == "pnpm-lock.yaml"]
     if len(lines) == len(skip):
-        return False
+        return False, None
     git(path, "add", "-A")
     if skip:
         git(path, "reset", "-q", "--", *skip)
-    # --no-verify: the point is to save the day's work; a failing hook must not lose it.
-    git(path, "commit", "-q", "--no-verify", "-m", f"WIP: issue-desks {c.today} (#{n})")
-    return True
+    p = run(["git", "-C", path, "commit", "-q", "-m", f"WIP: issue-desks {c.today} (#{n})"])
+    if p.returncode != 0:
+        return False, "\n".join(x for x in (p.stdout.strip(), p.stderr.strip()) if x) or f"exit {p.returncode}"
+    return True, None
 
 
 def handoff_body(c, text, branch, sha, pushed):
@@ -595,7 +607,15 @@ def cmd_close(c, a):
     path = w["path"]
 
     keep = []
-    committed = wip_commit(c, n, path)
+    committed, err = wip_commit(c, n, path)
+    if err:
+        # Nothing new was saved, so post no handoff that would say it was, and push nothing.
+        desk["last_close"] = {"at": now_iso(), "kept": ["WIP commit rejected"], "pushed": False}
+        save_state(c, st)
+        print(f"#{n}: kept the worktree {path}:\n  WIP commit rejected; the changes are still uncommitted there, "
+              "no push and no handoff comment. The commit said:")
+        print("\n".join("    " + line for line in err.splitlines()))
+        sys.exit(2)
     sha = git(path, "rev-parse", "HEAD")
     p = run(["git", "-C", path, "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], retry=True)
     pushed = p.returncode == 0

@@ -156,15 +156,19 @@ These points were settled while writing `scripts/desks.py`; they change or add t
   (push it or delete it by hand). A local branch whose commits are all on the remote, which is what yesterday's
   desk leaves behind because `--delete-branch` keeps branches it cannot prove merged, is deleted before the new
   desk takes the name.
-- The desk is created with `--issue <n>` only. `orca worktree create` refuses `--reference` together with the
-  legacy link flags, so the issue URL is not stored as a reference. issue-desks finds its own and others' holders
-  through `linkedIssue`, the branch and the desk name in `orca worktree ps` as well as `orca reference find`, but a
-  flow that only runs `reference find` may not see a desk.
+- The desk is created with `--issue <n>`, which sets `linkedIssue`. `orca worktree create` refuses `--reference`
+  together with that flag, so after the create succeeds `open` runs `orca reference add <issue url> --worktree
+  id:<worktree id>`, and a flow that only runs `orca reference find <issue url>` finds the desk too. If
+  `reference add` fails, the desk stays open and recorded and `open` prints a warning before the brief.
+  issue-desks itself finds holders through `linkedIssue`, the branch and the desk name in `orca worktree ps` as
+  well as `orca reference find`.
 - `close` needs the handoff file; the fallback summary from the diff and commits is the SKILL's job. The WIP
-  commit uses `--no-verify`, so a failing hook cannot lose the day's work. Besides a rejected push, a live
-  terminal and an agent that is not `done`, the worktree is also kept when `unverifiableTerminalCount` > 0, when
-  the handoff comment fails (it is posted once, never retried, so it is never doubled) and when `orca worktree rm`
-  fails. `close` exits 2 when it kept the worktree, after the save steps ran.
+  commit goes through the repo's commit hooks (stagify-fleet has world-guard hooks). When a hook rejects it,
+  `close` keeps the worktree with the changes uncommitted, pushes nothing, posts no handoff, prints the hook's
+  output and exits 2. Otherwise, besides a rejected push, a live terminal and an agent that is not `done`, the
+  worktree is also kept when `unverifiableTerminalCount` > 0, when the handoff comment fails (it is posted once,
+  never retried, so it is never doubled) and when `orca worktree rm` fails. `close` exits 2 when it kept the
+  worktree, after the save steps ran.
 - A desk whose worktree is already gone is recorded as closed by merge and gets no handoff comment, since there is
   nothing left to save.
 - Cross-repo desks stop with a "not yet implemented" error: a `repos` key in the config, or `open owner/other#n`.
