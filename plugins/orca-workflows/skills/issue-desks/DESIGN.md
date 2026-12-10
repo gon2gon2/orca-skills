@@ -47,8 +47,8 @@ Between people and machines, the only shared state is GitHub, so the claim lives
 - Work branches carry the login: `<login>/issue-<n>`. Two people never push to the same branch by naming.
 
 Between agents on one machine, Orca is the ledger. The key of a desk is the issue it serves, `owner/repo#n`.
-Before any flow creates a worktree for an issue or PR it checks `orca worktree ps` for a worktree that already
-holds that key, and issue-desks does the same before opening a desk.
+Before any flow creates a worktree for an issue or PR it asks Orca for a worktree that already holds that key
+(`orca reference find`, below), and issue-desks does the same before opening a desk.
 
 | Who | Situation | What issue-desks does |
 |---|---|---|
@@ -108,15 +108,28 @@ issue-desks handoff <YYYY-MM-DD> · <login>
 Then: done, left, blocked, the branches and the last commit of each. The morning brief is built from the newest
 handoff by the same login plus every comment after it.
 
-## To confirm while building
+## What Orca provides (checked on Orca 1.4.300)
 
-- That `orca worktree ps --json` rows give what the checks need (`liveTerminalCount`, `agents[].state`, the
-  worktree comment or another field to hold the key) on the Orca version in use. If no field can hold the key,
-  the worktree name `desk-<repo>-<n>` carries it.
-- How the evening run asks the agent in a desk for its handoff: `orca orchestration` ask/reply if the desk agent
-  was started as a worker, otherwise a terminal message and a file the agent writes.
-- Whether two automations in the same primary with `--reuse-session` queue their prompts in one session, which
-  would make the lock a second line of defence instead of the only one.
+The key needs no field of our own. `orca worktree create --issue <n>` and `orca worktree set --issue <n>` record
+the issue on the worktree (`linkedIssue` in `orca worktree ps --json`), and `--worktree issue:<n>` selects it.
+`orca reference add` attaches an issue URL to any workspace, which covers a desk worktree in another repo, and
+`orca reference find <issue url> --json` lists every workspace and agent tied to that issue, whichever flow made
+it. That is the ledger check. Two limits: `reference find` takes a full URL (bare numbers are refused), and a
+match means a reference was recorded, not that the agent there owns the issue. issue-desks therefore treats any
+match it did not make as "held by someone else" and asks no further.
+
+`orca worktree ps --json` rows carry what the close checks need: `liveTerminalCount`,
+`unverifiableTerminalCount`, `agents[].state`, `agents[].lastAssistantMessage` and `parentWorktreeId`.
+
+The evening handoff request goes to the desk's agent with
+`orca orchestration send --to <term_ handle or dispatch:id> --delivery queue`, which waits behind a turn in progress
+instead of interrupting it. The message names a file for the agent to write the handoff to; `close` reads that
+file, and falls back to a summary from the diff and commits when the file does not appear within the timeout.
+
+`--reuse-session` reuses the previous live session of the same automation only. Two automations in the same
+primary run in separate sessions and can overlap, so the lock in the state folder is the only thing that
+serialises them. Both automations are created with `--reuse-session`, so each keeps one session in the primary
+instead of opening a terminal per run.
 
 ## First user
 
