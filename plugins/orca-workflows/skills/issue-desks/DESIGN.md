@@ -1,6 +1,8 @@
 # issue-desks design
 
-Status: proposal. Nothing here is implemented yet.
+Status: `scripts/desks.py` is implemented (tested against fakes, see `scripts/test.sh`). SKILL.md, the bootstrap
+and cross-repo desks are not yet. Where the script settled or changed something below, "What desks.py does" at
+the end says so.
 
 ## What it is for
 
@@ -88,7 +90,7 @@ If B also runs issue-desks, the key check stops a second desk, because the key i
   desk for its handoff in the evening (falling back to a summary from the diff and commits), and how to report
   conflicts.
 - Repo config `.orca/issue-desks.json`, committed, holding only decisions people make: the label, open and close
-  times with time zone, `open_after`, the branch prefix, the language of comments, the agent to start. No absolute
+  times with time zone and days, `open_after`, the language of comments, the agent to start. No absolute
   paths, worktree ids or automation ids; the primary is found at run time as the worktree with
   `isMainWorktree: true`.
 - Local state in `~/.local/state/issue-desks/<OWNER>__<NAME>/` (or `$ISSUE_DESKS_STATE`): which desk lives in
@@ -136,3 +138,33 @@ instead of opening a terminal per run.
 stagify-fleet: label `triage`, open 10:40 and close 19:00 Asia/Seoul on weekdays, `open_after` today's
 `Daily triage <date>` issue, comments in Korean. It runs there for about a week before the skill is released in
 a plugin version.
+
+## What desks.py does
+
+These points were settled while writing `scripts/desks.py`; they change or add to what is above.
+
+- Config keys: `label`, `open` and `close` (`HH:MM`), `timezone`, `days` (default `mon`..`fri`), `open_after` as
+  `{"issue_title": "Daily triage {date}"}` (`{date}` is today in that time zone), `language`, `agent`. There is no
+  branch prefix: the branch is always `<login>/issue-<n>`, because the login in the name is the claim between
+  people, so it is not a setting.
+- What is due: desks open in the window `open <= now < close` on the configured days once `open_after` holds, and
+  close from `close` on. A desk left open from an earlier day can be closed at any time. `--has-work` answers from
+  that, reads only and takes no lock, so a precheck never waits on the lock.
+- The API budget is read from the same GraphQL query, so it is checked after that one query: below 200 points
+  left, the run opens nothing and says so.
+- One more conflict: a local branch `<login>/issue-<n>` in the primary with commits on no remote blocks the open
+  (push it or delete it by hand). A local branch whose commits are all on the remote, which is what yesterday's
+  desk leaves behind because `--delete-branch` keeps branches it cannot prove merged, is deleted before the new
+  desk takes the name.
+- The desk is created with `--issue <n>` only. `orca worktree create` refuses `--reference` together with the
+  legacy link flags, so the issue URL is not stored as a reference. issue-desks finds its own and others' holders
+  through `linkedIssue`, the branch and the desk name in `orca worktree ps` as well as `orca reference find`, but a
+  flow that only runs `reference find` may not see a desk.
+- `close` needs the handoff file; the fallback summary from the diff and commits is the SKILL's job. The WIP
+  commit uses `--no-verify`, so a failing hook cannot lose the day's work. Besides a rejected push, a live
+  terminal and an agent that is not `done`, the worktree is also kept when `unverifiableTerminalCount` > 0, when
+  the handoff comment fails (it is posted once, never retried, so it is never doubled) and when `orca worktree rm`
+  fails. `close` exits 2 when it kept the worktree, after the save steps ran.
+- A desk whose worktree is already gone is recorded as closed by merge and gets no handoff comment, since there is
+  nothing left to save.
+- Cross-repo desks stop with a "not yet implemented" error: a `repos` key in the config, or `open owner/other#n`.
