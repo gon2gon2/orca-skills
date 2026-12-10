@@ -1,0 +1,125 @@
+# issue-desks design
+
+Status: proposal. Nothing here is implemented yet.
+
+## What it is for
+
+A repo collects issues that need fixing (in the first user's case, the ones a daily triage automation files). The
+person works on them with an agent, or alone, over several days. issue-desks gives each issue its own Orca
+worktree for the day and keeps the work alive between days through GitHub, so a worktree can be thrown away every
+evening without losing anything.
+
+- Every morning at a set time it opens one worktree (a desk) per issue that is the user's to work on. It reads
+  the issue, its comments and the work branch to see where things stand, and starts an agent that summarises that
+  and waits.
+- Every evening at a set time it closes each desk. The agent in the desk writes a handoff comment on the issue
+  (what was done, what is left, what is blocked), uncommitted work is committed as WIP and pushed to the issue's
+  branch, and the worktree is removed.
+- The next morning the desk is opened again from that branch and that comment.
+
+GitHub (issue, comments, branch) is the durable record. The worktree is scratch space for one day. Opening a PR
+stays with the user: issue-desks only pushes WIP branches.
+
+It differs from issue-autopilot, which has an agent implement one issue alone in one run and end in a PR.
+issue-desks is for work that a person steers and that may take more than a day.
+
+## Rules it builds on
+
+orca-setup's rules apply as they are:
+
+- R1: the primary worktree coordinates. Only the session in the primary worktree creates or removes desks. Both
+  automations run in the primary with `--workspace-mode existing`, so a run never leaves a worktree of its own
+  behind.
+- R3: the coordinator removes worktrees whose PR merged. A desk with no merged PR is never removed by R3, and a
+  desk whose PR merged during the day may be removed by R3 before the evening close (see below).
+
+## Conflicts
+
+Several things can claim the same issue or branch: other people, issue-desks on another machine, and the user's
+own agents in other flows (orchestration workers, issue-autopilot runs, review-queue workers). issue-desks keeps
+two kinds of claim and never overwrites anything to resolve a conflict; it stops, leaves things as they are and
+reports.
+
+Between people and machines, the only shared state is GitHub, so the claim lives there:
+
+- A desk is opened only for an issue assigned to the `gh` user (`assignee:@me`). Issues with the configured
+  label that are unassigned or assigned to someone else are listed in the morning report and not opened.
+- Work branches carry the login: `<login>/issue-<n>`. Two people never push to the same branch by naming.
+
+Between agents on one machine, Orca is the ledger. The key of a desk is the issue it serves, `owner/repo#n`.
+Before any flow creates a worktree for an issue or PR it checks `orca worktree ps` for a worktree that already
+holds that key, and issue-desks does the same before opening a desk.
+
+| Who | Situation | What issue-desks does |
+|---|---|---|
+| Another person | took the same issue | opens only issues assigned to me; reports the rest |
+| Another person | pushed to my WIP branch | morning: starts from the remote head. Evening: a rejected push keeps the desk and reports it; never force-pushes |
+| Another person | commented on the issue | the morning brief includes every comment since my last handoff, whoever wrote it |
+| My other flows | an orchestration worker, issue-autopilot run or another worktree already holds the key | does not open a desk; reports which worktree holds it |
+| My other flows | a desk exists for the key but was not made by issue-desks | never closes or removes it; only desks recorded in its own state are closed |
+| R3 clean-up | the issue's PR merged during the day and R3 removed the desk | the evening close records "closed by merge" and does not treat the missing worktree as an error |
+| Other automations in the same primary (triage, review-queue) | fire at the same time | a lock file in the state folder serialises open, close and plan; a run that cannot take the lock within a few minutes exits and reports |
+| The automation that files the issues | still running when the morning open fires | `open_after` (optional) names a condition, such as "today's `Daily triage` issue exists"; until it holds, the precheck skips the run and a later run opens the desks |
+| The user | still working in a desk at closing time | saves everything (WIP commit, push, handoff comment) and keeps the worktree if a terminal is live; reports it |
+| Every flow | GitHub's API limit (5,000 an hour, shared by all agents of the account) | reads issues, comments and branches in one GraphQL query per run; skips and reports when the remaining budget is low |
+
+A conflict a run can't resolve is left as it is and listed in that run's report, with the worktree, branch or
+issue involved.
+
+## Across repos
+
+Each repo's primary owns the desks for its own issues. No coordinator spans repos.
+
+An issue in repo A may need changes in repo B (for example a stagify-fleet issue fixed in stagify). One desk may
+then hold worktrees in several repos. It is owned by A's primary, and every worktree in it is attached as a child
+of A's primary. The branch in B is `<login>/<A>-issue-<n>`. The handoff comment lists every branch of the desk.
+If B also runs issue-desks, the key check stops a second desk, because the key is always the issue's, `A#n`.
+
+## Parts
+
+- `scripts/desks.py`, which does everything that needs no judgement:
+  - `plan`: which desks to open or close today, and the conflicts found, as text or `--json`.
+  - `open <key>`: create the worktree from the remote work branch or the default branch, attach it to the
+    primary, record it in the state folder and print the brief for the agent.
+  - `close <key>`: WIP commit, push, post the handoff comment given in a file, remove the worktree with
+    `orca worktree rm --delete-branch --run-hooks`, update the state. Refuses when a check fails and says which.
+  - `--has-work`: exit 0 when a run has something to open or close, for the automation precheck.
+- `SKILL.md`: how the agent runs each step. The brief format for the morning agent, how to ask a live agent in a
+  desk for its handoff in the evening (falling back to a summary from the diff and commits), and how to report
+  conflicts.
+- Repo config `.orca/issue-desks.json`, committed, holding only decisions people make: the label, open and close
+  times with time zone, `open_after`, the branch prefix, the language of comments, the agent to start. No absolute
+  paths, worktree ids or automation ids; the primary is found at run time as the worktree with
+  `isMainWorktree: true`.
+- Local state in `~/.local/state/issue-desks/<OWNER>__<NAME>/` (or `$ISSUE_DESKS_STATE`): which desk lives in
+  which worktree, which desks issue-desks made, and the lock.
+- Bootstrap: writes the config with the user and registers two Orca automations in the primary, open and close,
+  each with `desks.py --has-work` as its precheck.
+
+## Handoff comment
+
+One comment per close, on the issue, in the configured language. It has a fixed first line so the next open can
+find the latest one:
+
+```
+issue-desks handoff <YYYY-MM-DD> · <login>
+```
+
+Then: done, left, blocked, the branches and the last commit of each. The morning brief is built from the newest
+handoff by the same login plus every comment after it.
+
+## To confirm while building
+
+- That `orca worktree ps --json` rows give what the checks need (`liveTerminalCount`, `agents[].state`, the
+  worktree comment or another field to hold the key) on the Orca version in use. If no field can hold the key,
+  the worktree name `desk-<repo>-<n>` carries it.
+- How the evening run asks the agent in a desk for its handoff: `orca orchestration` ask/reply if the desk agent
+  was started as a worker, otherwise a terminal message and a file the agent writes.
+- Whether two automations in the same primary with `--reuse-session` queue their prompts in one session, which
+  would make the lock a second line of defence instead of the only one.
+
+## First user
+
+stagify-fleet: label `triage`, open 10:40 and close 19:00 Asia/Seoul on weekdays, `open_after` today's
+`Daily triage <date>` issue, comments in Korean. It runs there for about a week before the skill is released in
+a plugin version.
