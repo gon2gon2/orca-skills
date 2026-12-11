@@ -21,12 +21,14 @@ at closing time is not due again until the next evening, though `close` can be r
 any time. A kept desk is still open the next morning and is not opened again.
 
 `close` exits 2 when it kept the worktree because a check failed (push rejected, handoff comment
-failed, a live terminal that is not an agent's, an agent that is not done); the save steps still
-ran. When every agent in the desk is done and nothing else is live, it closes the agents'
-terminals (`orca terminal close`) before removing the worktree. When a commit
-hook rejects the WIP commit, it also exits 2, and then pushes nothing and posts no handoff. It
-commits through the repo's hooks, never force
-pushes, pushes only to `<login>/issue-<n>`, and removes only worktrees it recorded as its own.
+failed, a shell in use, an agent that is not done); the save steps still ran. A shell is idle only
+when it is the one Orca opened with the desk (recorded by `open`) and has printed nothing since its
+first prompt; any other non-agent terminal is in use. When nothing keeps the desk, it closes the
+agents' terminals and the idle shells (`orca terminal close`) before removing the worktree. When a
+commit hook rejects the WIP commit, it also exits 2, and then pushes nothing and posts no handoff.
+A desk with no commits ahead of the default branch pushes no branch, and its handoff says so. It
+commits through the repo's hooks, never force pushes, pushes only to `<login>/issue-<n>`, and
+removes only worktrees it recorded as its own.
 
 State lives in <state>/<OWNER>__<NAME>/ (desks.json and the lock): <state> is --state-dir, then
 $ISSUE_DESKS_STATE, then ~/.local/state/issue-desks. plan, open and close hold the lock; a run
@@ -53,6 +55,8 @@ DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MIN_BUDGET = 200
 # Network blips and a flapping VPN clear up within seconds; anything else fails at once.
 RETRIES = 3
+# A shell Orca opened with a desk draws its first prompt within this long of being recorded.
+SHELL_GRACE_MS = 60_000
 NETWORK = re.compile(r"IP allow list|timeout|timed out|connection|could not resolve|EOF|50\d", re.I)
 
 QUERY = """
@@ -345,23 +349,62 @@ def local_branch(c, branch, remote):
 
 
 def check_row(w):
-    """(why the desk must be kept, the terminals of its idle agents) from its `orca worktree ps` row.
-
-    The desk's own agent keeps a terminal live all day. When every agent is done and no other
-    terminal is live, those terminals are the only thing left, and close may stop them.
-    """
+    """Why the desk must be kept, from what its `orca worktree ps` row says about its agents."""
     why = []
-    agents = w.get("agents") or []
-    for ag in agents:
+    for ag in w.get("agents") or []:
         if ag.get("state") != "done":
             why.append(f"agent {ag.get('agentType') or ag.get('address') or '?'} is {ag.get('state')}")
-    ptys = [ag["address"] for ag in agents if ag.get("hasLivePty") and ag.get("address")]
-    live = w.get("liveTerminalCount", 0)
-    if live > len(ptys):
-        why.append(f"liveTerminalCount is {live}, {live - len(ptys)} of them not an agent's")
     if w.get("unverifiableTerminalCount", 0) > 0:
         why.append(f"unverifiableTerminalCount is {w['unverifiableTerminalCount']}")
-    return why, ptys
+    return why
+
+
+def desk_terminals(wid):
+    """The live terminals of a worktree from `orca terminal list`, or None when Orca cannot say."""
+    r = run(["orca", "terminal", "list", "--worktree", f"id:{wid}", "--limit", "1000", "--json"])
+    try:
+        res = json.loads(r.stdout).get("result") or {}
+    except ValueError:
+        return None
+    if r.returncode != 0 or res.get("truncated") or not isinstance(res.get("terminals"), list):
+        return None
+    return res["terminals"]
+
+
+def check_terminals(c, desk, w, terms):
+    """(why the desk must be kept, the terminals close may stop) for a desk about to be removed.
+
+    Orca reports no foreground process for a terminal, so a shell counts as idle only when it is
+    one Orca opened with the desk (recorded by `open`) and it has printed nothing since its first
+    prompt. Agent terminals may be stopped once every agent is done. Any other shell is in use.
+    """
+    why = check_row(w)
+    if terms is None:
+        return why + ["cannot list the desk's terminals (`orca terminal list` failed)"], []
+    agent_handles = {ag.get("address") for ag in w.get("agents") or []}
+    shells = {s["handle"]: s for s in desk.get("shells") or []}
+    stop = []
+    for t in terms:
+        h = t.get("handle")
+        if t.get("agentIdentity") or h in agent_handles:
+            stop.append(h)
+            continue
+        label = f"terminal {h} ({t.get('title') or 'untitled'})"
+        s = shells.get(h)
+        if s is None:
+            why.append(f"{label} is not an agent's and was not opened with the desk")
+            continue
+        quiet_until = max(desk.get("opened_ms") or 0, s.get("lastOutputAt") or 0) + SHELL_GRACE_MS
+        last = t.get("lastOutputAt") or 0
+        if last > quiet_until:
+            at = datetime.datetime.fromtimestamp(last / 1000, c.tz).strftime("%Y-%m-%d %H:%M")
+            why.append(f"{label} has output since the desk opened (last at {at})")
+        else:
+            stop.append(h)
+    live = w.get("liveTerminalCount", 0)
+    if live > len(terms):
+        why.append(f"liveTerminalCount is {live}, but `orca terminal list` shows {len(terms)}")
+    return why, stop
 
 
 def build_plan(c):
@@ -423,7 +466,7 @@ def build_plan(c):
         tried = (desk.get("last_close") or {}).get("attempt_at")
         due = closing and not (tried and datetime.datetime.fromisoformat(tried) >= close_at)
         entry = {"number": n, "worktree": desk["path"], "branch": desk["branch"], "gone": w is None,
-                 "keep": check_row(w)[0] if w else []}
+                 "keep": check_row(w) if w else []}
         if w is None:
             conflicts.append({"kind": "closed-by-merge", "issue": n, "blocking": False, "worktree": desk["path"],
                               "detail": "the worktree is gone (R3 removed it after a merge); close records it"})
@@ -548,10 +591,22 @@ def cmd_open(c, a):
         if not rows:
             sys.exit(f"created {desk_name(c, n)}, but cannot find it in `orca worktree ps`; it is not recorded")
         wid, path = rows[0]["worktreeId"], rows[0]["path"]
+    opened_ms = int(time.time() * 1000)
     st = load_state(c)
     st["desks"][str(n)] = {"number": n, "made_by": "issue-desks", "status": "open", "worktree_id": wid,
                            "path": path, "name": desk_name(c, n), "branch": branch, "base": base,
-                           "opened_at": now_iso(), "opened_date": c.today}
+                           "opened_at": now_iso(), "opened_date": c.today, "opened_ms": opened_ms, "shells": []}
+    save_state(c, st)
+    # Orca opens a plain shell in every new worktree (`worktree create` has no flag to skip it).
+    # Record it, so close can tell it from a shell someone opened later.
+    deadline = time.time() + float(os.environ.get("ISSUE_DESKS_TERMINAL_WAIT", "5"))
+    while True:
+        shells = [{"handle": t["handle"], "lastOutputAt": t.get("lastOutputAt")}
+                  for t in desk_terminals(wid) or [] if t.get("handle") and not t.get("agentIdentity")]
+        if shells or time.time() >= deadline:
+            break
+        time.sleep(1)
+    st["desks"][str(n)]["shells"] = shells
     save_state(c, st)
     # `--issue` sets linkedIssue only; the reference is what `orca reference find <url>` sees.
     ref = run(["orca", "reference", "add", c.issues[n]["url"], "--worktree", f"id:{wid}", "--json"])
@@ -584,11 +639,14 @@ def wip_commit(c, n, path):
     return True, None
 
 
-def handoff_body(c, text, branch, sha, pushed):
+def handoff_body(c, text, branch, sha, pushed, ahead):
     lines = text.strip().splitlines()
     if lines and lines[0].startswith(HEADER):
         lines = lines[1:]
-    tail = f"Branch: `{branch}` @ {sha[:7]}" + ("" if pushed else " (not pushed: the push was rejected)")
+    if not ahead:
+        tail = f"Branch: none (no commits ahead of {c.default})"
+    else:
+        tail = f"Branch: `{branch}` @ {sha[:7]}" + ("" if pushed else " (not pushed: the push was rejected)")
     return f"{HEADER} {c.today} · {c.login}\n\n" + "\n".join(lines).strip() + f"\n\n{tail}\n"
 
 
@@ -633,11 +691,16 @@ def cmd_close(c, a):
         print("\n".join("    " + line for line in err.splitlines()))
         sys.exit(2)
     sha = git(path, "rev-parse", "HEAD")
-    p = run(["git", "-C", path, "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], retry=True)
-    pushed = p.returncode == 0
-    if not pushed:
-        keep.append(f"push rejected: {p.stderr.strip().splitlines()[-1] if p.stderr.strip() else 'no message'}")
-    body = handoff_body(c, text, branch, sha, pushed)
+    git(path, "fetch", "-q", "origin", c.default, retry=True)
+    ahead = int(git(path, "rev-list", "--count", f"origin/{c.default}..HEAD") or 0)
+    pushed = False
+    if ahead:
+        p = run(["git", "-C", path, "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], retry=True)
+        pushed = p.returncode == 0
+        if not pushed:
+            keep.append(f"push rejected: {p.stderr.strip().splitlines()[-1] if p.stderr.strip() else 'no message'}")
+    # With nothing ahead of the default branch there is no work branch to push (or to leave behind).
+    body = handoff_body(c, text, branch, sha, pushed, ahead)
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
         f.write(body)
     # One attempt only: a retry after a dropped connection could post the comment twice.
@@ -645,23 +708,24 @@ def cmd_close(c, a):
     os.unlink(f.name)
     if p.returncode != 0:
         keep.append(f"handoff comment failed: {p.stderr.strip()} (check the issue before retrying)")
-    why, ptys = check_row(w)
+    why, stop = check_terminals(c, desk, w, desk_terminals(desk["worktree_id"]))
     keep += why
-    if not keep and ptys:
-        # Every agent is done and nothing else is live: stop the agents' terminals. The handoff
-        # and the work are on GitHub by now, and the desk is scratch space.
-        for h in ptys:
+    if not keep and stop:
+        # Every agent is done and every shell is the untouched one Orca opened: stop them. The
+        # handoff and the work are on GitHub by now, and the desk is scratch space.
+        for h in stop:
             r = run(["orca", "terminal", "close", "--terminal", h, "--json"])
             if r.returncode != 0:
-                keep.append(f"could not close the agent terminal {h}: {(r.stderr or r.stdout).strip()[:200]}")
+                keep.append(f"could not close the terminal {h}: {(r.stderr or r.stdout).strip()[:200]}")
         if not keep:
             read_orca(c)
             w2 = c.rows.get(desk["worktree_id"])
             if w2 and w2.get("liveTerminalCount", 0) > 0:
-                keep.append(f"liveTerminalCount is still {w2['liveTerminalCount']} after closing the agents' terminals")
+                keep.append(f"liveTerminalCount is still {w2['liveTerminalCount']} after closing the idle terminals")
 
     saved = (f"#{n}: " + ("WIP committed, " if committed else "nothing to commit, ")
-             + (f"pushed {sha[:7]} to {branch}" if pushed else "not pushed")
+             + (f"pushed {sha[:7]} to {branch}" if pushed else
+                f"nothing ahead of {c.default}, no branch pushed" if not ahead else "not pushed")
              + (", handoff posted" if not any(k.startswith("handoff") for k in keep) else ""))
     if not keep:
         res = run(["orca", "worktree", "rm", "--worktree", f"id:{desk['worktree_id']}", "--delete-branch",

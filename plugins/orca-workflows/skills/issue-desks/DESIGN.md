@@ -152,11 +152,29 @@ These points were settled while writing `scripts/desks.py`; they change or add t
   again until the next evening, so a second run that evening posts no second handoff; `close <n>` by hand still
   works at any time. The next morning a kept desk is simply still open: it is neither closed nor opened again.
   `--has-work` answers from that, reads only and takes no lock, so a precheck never waits on the lock.
-- The desk's own agent keeps a terminal live all day, so a plain `liveTerminalCount > 0` check would keep every
-  desk. `close` counts the agents' terminals (`agents[]` with `hasLivePty` and an `address`) apart from the
-  others. When every agent is `done` and no other terminal is live, it closes the agents' terminals with
-  `orca terminal close --terminal <handle>`, checks `liveTerminalCount` is 0 again, and removes the worktree. A
-  live terminal that is not an agent's means the user is still there, and the desk is kept.
+- A plain `liveTerminalCount > 0` check would keep every desk: the desk's own agent keeps a terminal live all
+  day, and Orca opens a plain shell in every new worktree (`orca worktree create` has no flag to skip it; only
+  `--agent` turns that first terminal into an agent's). The live smoke test on stagify-fleet #85 kept its desk
+  for exactly that shell. So `close` sorts the rows of `orca terminal list --worktree id:<desk>`:
+  - A terminal with an `agentIdentity`, or whose handle is an `agents[].address`, is an agent's. It may be
+    stopped once every agent is `done`.
+  - Orca exposes no foreground process for a terminal: `orca terminal list` and `show` give `title`, `preview`
+    and `lastOutputAt`, and `orca terminal wait` only knows `exit` and `tui-idle`. Titles and previews depend on
+    the user's shell prompt, so they are not used. The rule uses what `open` can know for sure: right after the
+    create, it records the handles of the non-agent terminals in the new desk (waiting up to 5 seconds,
+    `$ISSUE_DESKS_TERMINAL_WAIT`, for Orca to open the shell) and when the desk was opened.
+  - A shell is idle, and may be stopped, only when it is one of those recorded shells and its `lastOutputAt` is
+    no later than one minute after the desk opened (or after the `lastOutputAt` recorded then), so it has printed
+    nothing beyond its first prompt. Any other non-agent terminal is in use and keeps the desk: a recorded shell
+    with later output (someone typed in it, or ran something), and any shell not opened with the desk, however
+    quiet. The output names the terminal, its title and when it last printed.
+  - This errs toward keeping. A prompt that redraws itself (on a pane resize, or a prompt with a clock that
+    repaints) counts as output, so such a desk is kept until the user closes that shell. Desks opened before this
+    rule have no recorded shells, so their shells always keep them.
+  When nothing keeps the desk, `close` stops the agent terminals and idle shells with
+  `orca terminal close --terminal <handle>`, checks `liveTerminalCount` is 0 again, and removes the worktree. If
+  `orca terminal list` fails or is truncated, or `liveTerminalCount` is higher than the terminals it lists, the
+  desk is kept.
 - The API budget is read from the same GraphQL query, so it is checked after that one query: below 200 points
   left, the run opens nothing and says so.
 - One more conflict: a local branch `<login>/issue-<n>` in the primary with commits on no remote blocks the open
@@ -176,6 +194,11 @@ These points were settled while writing `scripts/desks.py`; they change or add t
   worktree is also kept when `unverifiableTerminalCount` > 0, when the handoff comment fails (it is posted once,
   never retried, so it is never doubled) and when `orca worktree rm` fails. `close` exits 2 when it kept the
   worktree, after the save steps ran.
+- A work branch exists on GitHub only when it carries work. After the WIP commit, `close` fetches the default
+  branch and counts the commits on HEAD ahead of it. With none (the desk was opened and nothing was committed or
+  changed), it pushes nothing, the handoff says `Branch: none (no commits ahead of <default>)`, and the desk is
+  removed as usual. `open` still makes the local `<login>/issue-<n>` branch for the worktree; `--delete-branch`
+  removes it with the desk.
 - A desk whose worktree is already gone is recorded as closed by merge and gets no handoff comment, since there is
   nothing left to save.
 - Cross-repo desks stop with a "not yet implemented" error: a `repos` key in the config, or `open owner/other#n`.

@@ -63,7 +63,7 @@ PY
 
 cat > "$tmp/bin/orca" <<'PY'
 #!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 a = sys.argv[1:]
 d = os.environ["FAKE"]
 path = os.path.join(d, "orca.json")
@@ -75,8 +75,15 @@ def log(line):
         f.write(line + "\n")
 def ok(result):
     print(json.dumps({"ok": True, "result": result}))
+for w in st["worktrees"]:
+    if "terminals" in w:
+        w["liveTerminalCount"] = len(w["terminals"])
 if a[:2] == ["worktree", "ps"]:
     ok({"worktrees": st["worktrees"], "truncated": False})
+elif a[:2] == ["terminal", "list"]:
+    sel = opt("--worktree")
+    ok({"terminals": [dict(t, worktreeId=w["worktreeId"]) for w in st["worktrees"] if "id:" + w["worktreeId"] == sel
+                      for t in w.get("terminals", [])], "truncated": False})
 elif a[:2] == ["reference", "find"]:
     ok({"kind": "reference_matches", "matches": st["refs"].get(a[2], []), "truncated": False})
 elif a[:2] == ["reference", "add"]:
@@ -99,16 +106,19 @@ elif a[:2] == ["worktree", "create"]:
     st["worktrees"].append({"worktreeId": wid, "repoId": "R1", "repo": "r", "path": wt, "isMainWorktree": False,
                             "branch": "refs/heads/" + opt("--branch"), "displayName": opt("--name"),
                             "linkedIssue": {"number": int(opt("--issue"))}, "isArchived": False,
-                            "liveTerminalCount": 0, "unverifiableTerminalCount": 0, "agents": []})
+                            "liveTerminalCount": 0, "unverifiableTerminalCount": 0, "agents": [],
+                            # Like Orca, a new worktree gets a plain shell that has drawn its prompt.
+                            "terminals": [{"handle": "term_sh_" + opt("--name"), "title": "..sk-" + opt("--issue"),
+                                           "agentIdentity": None, "lastOutputAt": int(time.time() * 1000),
+                                           "preview": "~/wt %"}]})
     json.dump(st, open(path, "w"))
     ok({"worktree": {"id": wid, "path": wt}})
 elif a[:2] == ["terminal", "close"]:
     log("terminal close " + " ".join(a[2:]))
     h = opt("--terminal")
     for w in st["worktrees"]:
-        if any(ag.get("address") == h for ag in w["agents"]):
-            w["agents"] = [ag for ag in w["agents"] if ag.get("address") != h]
-            w["liveTerminalCount"] -= 1
+        w["agents"] = [ag for ag in w["agents"] if ag.get("address") != h]
+        w["terminals"] = [t for t in w.get("terminals", []) if t["handle"] != h]
     json.dump(st, open(path, "w"))
     ok({"closed": h})
 elif a[:2] == ["worktree", "rm"]:
@@ -306,7 +316,8 @@ W1="$tmp/wt/desk-r-1"
 echo "work" > "$W1/fix.txt"; echo lock > "$W1/pnpm-lock.yaml"; mkdir -p "$W1/sub" && echo l > "$W1/sub/pnpm-lock.yaml"
 printf 'Done: fixed\nLeft: tests\n' > "$tmp/h1.md"
 out=$(ISSUE_DESKS_NOW=$EVENING D --has-work); code "has-work at closing time" $? 0
-out=$(ISSUE_DESKS_NOW=$EVENING D close 1 --handoff-file "$tmp/h1.md"); code "close 1" $? 0
+out=$(ISSUE_DESKS_NOW=$EVENING D close 1 --handoff-file "$tmp/h1.md"); code "close 1 with the shell Orca opened untouched" $? 0
+has "the untouched shell is closed" "$(cat "$tmp/orca.log")" "terminal close --terminal term_sh_desk-r-1"
 has "WIP pushed" "$(git -C "$tmp/origin.git" ls-tree -r --name-only me/issue-1)" "fix.txt"
 hasnt "pnpm-lock not committed" "$(git -C "$tmp/origin.git" ls-tree -r --name-only me/issue-1)" "pnpm-lock"
 has "handoff header" "$(cat "$tmp/comments.log")" "issue-desks handoff 2026-12-10 · me"
@@ -336,23 +347,34 @@ hasnt "kept desk not closed in the morning" "$(echo "$next" | jq_ '[x["number"] 
 has "kept desk listed as open" "$(echo "$next" | jq_ '[x["number"] for x in d["open"]]')" "2"
 hasnt "kept desk not reopened" "$(echo "$next" | jq_ '[x["number"] for x in d["to_open"]]')" "2"
 
-# row: the user is still working at closing time.
-orca_row desk-r-8 liveTerminalCount 1
+# row: the user is still working at closing time. The shell Orca opened with the desk has output
+# since the desk opened (someone typed in it), so it is in use.
+has "open recorded the shell Orca opened" "$(cat "$tmp/state/o__r/desks.json")" "term_sh_desk-r-8"
+later=$(( $(date +%s) * 1000 + 3600000 ))
+SH8='{"handle": "term_sh_desk-r-8", "title": "vim", "agentIdentity": null, "lastOutputAt": '$later'}'
+IDLE8='{"handle": "term_sh_desk-r-8", "title": "..sk-8", "agentIdentity": null, "lastOutputAt": 0}'
+AG8='{"handle": "term_8", "title": "claude", "agentIdentity": "claude", "lastOutputAt": '$later'}'
+orca_row desk-r-8 terminals "[$SH8]"
 echo w8 > "$tmp/wt/desk-r-8/w8"
-out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "live terminal keeps the desk" $? 2
-has "names the check" "$out" "liveTerminalCount"
+out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "a used shell keeps the desk" $? 2
+has "names the terminal" "$out" "term_sh_desk-r-8"; has "says why" "$out" "output since the desk opened"
 has "saved anyway" "$(git -C "$tmp/origin.git" ls-tree -r --name-only me/issue-8)" "w8"
-orca_row desk-r-8 liveTerminalCount 0
+# A shell someone opened later counts as in use, however quiet.
+orca_row desk-r-8 terminals '[{"handle": "term_mine", "title": "zsh", "agentIdentity": null, "lastOutputAt": 0}]'
+out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "a shell opened later keeps the desk" $? 2
+has "names it" "$out" "term_mine"; has "says it was not opened with the desk" "$out" "not opened with the desk"
+orca_row desk-r-8 terminals "[$IDLE8]"
 orca_row desk-r-8 agents '[{"agentType": "claude", "state": "working"}]'
 out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "busy agent keeps the desk" $? 2
 has "names the agent" "$out" "working"
-# The desk's own agent is done, but a second terminal is live: the user is still in there.
+# The desk's own agent is done, but the shell is in use: the user is still in there.
 orca_row desk-r-8 agents '[{"agentType": "claude", "state": "done", "hasLivePty": true, "address": "term_8"}]'
-orca_row desk-r-8 liveTerminalCount 2
-out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "an extra live terminal keeps the desk" $? 2
-has "names the extra terminal" "$out" "not an agent's"
-hasnt "the idle agent is left alone then" "$(cat "$tmp/orca.log")" "terminal close"
-orca_row desk-r-8 liveTerminalCount 1
+orca_row desk-r-8 terminals "[$AG8, $SH8]"
+out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md" 2>&1); code "a used shell keeps a desk whose agent is done" $? 2
+has "names the used shell" "$out" "term_sh_desk-r-8"
+hasnt "the done agent is left alone then" "$(cat "$tmp/orca.log")" "terminal close --terminal term_8"
+hasnt "and so is the shell" "$(cat "$tmp/orca.log")" "terminal close --terminal term_sh_desk-r-8"
+orca_row desk-r-8 terminals "[$AG8, $IDLE8]"
 # Never push to a branch that is not <login>/issue-<n>.
 python3 - "$tmp/state/o__r/desks.json" <<'PY'
 import json, sys
@@ -368,6 +390,7 @@ p = sys.argv[1]; s = json.load(open(p)); s["desks"]["8"]["branch"] = "me/issue-8
 PY
 out=$(ISSUE_DESKS_NOW=$EVENING D close 8 --handoff-file "$tmp/h1.md"); code "close 8 once checks pass" $? 0
 has "the done agent's terminal is closed first" "$(cat "$tmp/orca.log")" "terminal close --terminal term_8"
+has "and the untouched shell" "$(cat "$tmp/orca.log")" "terminal close --terminal term_sh_desk-r-8"
 has "then the desk is removed" "$(tail -1 "$tmp/orca.log")" "rm --worktree id:R1::$tmp/wt/desk-r-8"
 
 # row: a desk not made by issue-desks is never closed.
@@ -409,6 +432,20 @@ has "names the failed check" "$out" "WIP commit rejected"
 has "work still uncommitted" "$(git -C "$tmp/wt/desk-r-1" status --porcelain)" "hooked.txt"
 has "state still open" "$(cat "$tmp/state/o__r/desks.json")" '"status": "open"'
 rm "$P/.git/hooks/pre-commit"
+
+# A desk with no commits and no changes: no work branch is pushed, and the handoff says so.
+python3 - "$tmp/gh.json" <<'PY'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["issues"].append({"number": 10, "assign": ["me"]}); json.dump(d, open(p, "w"))
+PY
+ISSUE_DESKS_NOW=$DAY D open 10 >/dev/null; code "open 10" $? 0
+n_before=$(grep -c '^=== ' "$tmp/comments.log")
+out=$(ISSUE_DESKS_NOW=$EVENING D close 10 --handoff-file "$tmp/h1.md"); code "close 10 with nothing ahead of main" $? 0
+git -C "$tmp/origin.git" rev-parse -q --verify refs/heads/me/issue-10 >/dev/null && no "pushed a branch with nothing ahead of main" || ok
+has "says nothing was pushed" "$out" "nothing ahead of main"
+[ "$(grep -c '^=== ' "$tmp/comments.log")" = $((n_before + 1)) ] && ok || no "no handoff for an empty desk"
+has "handoff says there is no branch" "$(tail -5 "$tmp/comments.log")" "Branch: none"
+has "empty desk removed" "$(tail -1 "$tmp/orca.log")" "rm --worktree id:R1::$tmp/wt/desk-r-10"
 
 # Cross-repo config.
 cp "$P/.orca/issue-desks.json" "$tmp/cfg.bak"

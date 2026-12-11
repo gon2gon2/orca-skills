@@ -159,15 +159,17 @@ then enable both with `orca automations edit <id> --enabled --json`.
    - Exit 0: saved and removed.
    - Exit 2: the work was saved as far as it could be, but the worktree is kept; the output names each check
      that failed. A rejected push (someone else pushed to the branch), a live terminal that is not an agent's
-     (the user is still there), an agent that is not `done`, a failed handoff comment. When a commit hook rejects
+     that someone used (the user is still there), an agent that is not `done`, a failed handoff comment. When a commit hook rejects
      the WIP commit, nothing is pushed and no handoff is posted; the hook's output is printed. Leave a kept desk
      as it is; the next evening tries again.
    - Exit 1: refused or failed before saving anything (the lock, a desk issue-desks did not make, a branch it
      won't push to). Report the message.
 
    `close` writes the handoff's first line itself (`issue-desks handoff <date> · <login>`) and adds the branch
-   and its last commit. When every agent in the desk is `done` and no other terminal is live, it closes the
-   agents' terminals before removing the worktree.
+   and its last commit, or `Branch: none` when the desk has no commits ahead of the default branch (then nothing
+   is pushed). Before removing the worktree it closes the agents' terminals once every agent is `done`, and the
+   shell Orca opened with the desk if nobody has typed in it. Any other shell, or that one with output since the
+   morning, keeps the desk.
 5. Report: desks closed, desks kept and why, desks recorded as closed by merge.
 
 ## Running it by hand
