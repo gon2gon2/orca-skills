@@ -1,0 +1,3 @@
+interface:
+  display_name: "issue-desks"
+  short_description: "One Orca worktree per assigned issue per day, carried over between days through GitHub."
